@@ -1,0 +1,74 @@
+name: Get GeckoView
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  get:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cat > get_geckoview.py <<'PY'
+          #!/usr/bin/env python3
+          """Downloads GeckoView (ARMv7), all its dependencies and D8 (r8.jar) into geckoview-armv7.zip."""
+          import re, sys, zipfile, urllib.request, urllib.error
+          import xml.etree.ElementTree as ET
+
+          REPOS = ["https://maven.mozilla.org/maven2", "https://dl.google.com/dl/android/maven2",
+                   "https://repo1.maven.org/maven2"]
+          ROOTS = [("org.mozilla.geckoview", "geckoview-armeabi-v7a", "162.0.20261214154921"),
+                   ("com.android.tools", "r8", None)]  # None = newest stable
+
+          def get(path):
+              for repo in REPOS:
+                  try:
+                      with urllib.request.urlopen(f"{repo}/{path}", timeout=120) as r:
+                          return r.read()
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (403, 404): raise
+              return None
+
+          def key(v):
+              return [int(x) for x in re.findall(r"\d+", v)]
+
+          def newest(g, a):
+              data = get(f"{g.replace('.', '/')}/{a}/maven-metadata.xml")
+              if not data: sys.exit(f"Not found: {g}:{a}")
+              stable = [v.text for v in ET.fromstring(data).iter("version") if re.fullmatch(r"[\d.]+", v.text)]
+              return max(stable, key=key)
+
+          def deps(pom):
+              root = ET.fromstring(pom)
+              ns = root.tag[:root.tag.index("}") + 1] if "}" in root.tag else ""
+              for d in root.findall(f"{ns}dependencies/{ns}dependency"):
+                  f = lambda n: (d.findtext(ns + n) or "").strip()
+                  if f("scope") in ("", "compile", "runtime") and f("optional") != "true":
+                      yield f("groupId"), f("artifactId"), f("version").strip("[]()").split(",")[0]
+
+          chosen, poms, todo = {}, {}, list(ROOTS)
+          while todo:
+              g, a, v = todo.pop()
+              v = v or newest(g, a)
+              if (g, a) in chosen and key(chosen[g, a]) >= key(v): continue
+              pom = get(f"{g.replace('.', '/')}/{a}/{v}/{a}-{v}.pom")
+              if not pom: sys.exit(f"Missing: {g}:{a}:{v}")
+              chosen[g, a], poms[g, a] = v, pom
+              if a != "r8": todo += list(deps(pom))
+
+          with zipfile.ZipFile("geckoview-armv7.zip", "w") as z:
+              for (g, a), v in sorted(chosen.items()):
+                  base = f"{g.replace('.', '/')}/{a}/{v}/{a}-{v}"
+                  z.writestr(base + ".pom", poms[g, a])
+                  kind = re.search(rb"<packaging>\s*(\w+)", poms[g, a])
+                  kind = kind.group(1).decode() if kind else "jar"
+                  if kind == "pom": continue
+                  data = get(f"{base}.{'aar' if kind == 'aar' else 'jar'}")
+                  if not data: sys.exit(f"Missing file for {g}:{a}:{v}")
+                  z.writestr(f"{base}.{'aar' if kind == 'aar' else 'jar'}", data)
+                  print(f"OK {a} {v} ({len(data) // 1024} KB)")
+          print(f"\nDone: geckoview-armv7.zip, {len(chosen)} libraries")
+          PY
+          python3 get_geckoview.py
+      - run: gh release create geckoview-armv7 geckoview-armv7.zip --title "GeckoView ARMv7" --notes "Build inputs"
+        env:
+          GH_TOKEN: ${{ github.token }}
